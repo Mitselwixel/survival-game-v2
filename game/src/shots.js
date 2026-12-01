@@ -1,209 +1,261 @@
-// Emberfall Vale — screenshot scenes. Each scene plays the real rules
-// forward from a fresh world (seed 1) with a deterministic autopilot, so
-// the frame is what a short game really looks like and the same seed always
-// gives the same frame.
-import { STEP, DAY_SECONDS, VALLEY } from './config.js';
-import { createWorld, stepWorld, inStream } from './world.js';
-import { SCREEN_PLAY } from './render.js';
+// Screenshot staging: each scene plays the real rules forward from a fresh
+// world (seed 1) with a goal-driven autopilot — walk to the nearest needed
+// resource, chop/mine/pick, build, stand by the fire at night and swing at
+// wolves, then hold for the final frame. No mocks: every pixel is the game.
+import { createWorld, stepWorld, DT, DAY_LEN, BUILD_DEFS, isWater, dayPhase, lightLevel } from './world.js';
+import { dist, clamp } from './rng.js';
 
-const SCENES = {
-  day: { untilDay: 1, untilTime: 35, need: { wood: 6, stone: 2, berry: 4 }, build: false },
-  build: { untilDay: 1, untilTime: 63.6, need: { wood: 9, stone: 3, berry: 2 }, build: true },
-  // Night ends as soon as a wolf is clearly on screen (not under the HUD)
-  // after at least one kill, or at the cap — so the threat is visible.
-  night: { untilDay: 1, untilTime: 86.4, minTime: 76, need: { wood: 9, stone: 3, berry: 2 }, build: true },
-  dawn: { untilDay: 2, untilTime: 16.8, need: { wood: 9, stone: 3, berry: 2 }, build: true },
+export const SCENES = [
+  { name: '1-day.jpg', shot: 'day' },
+  { name: '2-build.jpg', shot: 'build' },
+  { name: '3-night.jpg', shot: 'night' },
+  { name: '4-dawn.jpg', shot: 'dawn' },
+];
+
+const BUILD_SPOTS = {
+  campfire: [[52, 12], [40, 44], [60, -30], [24, 48]],
+  wall: [[88, -22], [96, 8], [78, -44], [104, -16]],
+  torch: [[-46, 30], [-40, -38], [-58, 6], [-30, 48]],
+  shelter: [[-72, -42], [-84, 10], [-64, -64], [-96, -30]],
 };
 
-function dist(ax, ay, bx, by) {
-  return Math.hypot(ax - bx, ay - by);
+function spotFree(world, kind, x, y) {
+  const def = BUILD_DEFS[kind];
+  if (isWater(world, x, y)) return false;
+  for (const b of world.buildings) if (dist(x, y, b.x, b.y) < def.r + BUILD_DEFS[b.kind].r + 6) return false;
+  for (const r of world.resources) if (!r.depleted && dist(x, y, r.x, r.y) < def.r + 16) return false;
+  return true;
 }
 
-function nearest(list, x, y, test) {
-  let best = null;
-  let bestD = Infinity;
-  for (const item of list) {
-    if (test && !test(item)) continue;
-    const d = dist(x, y, item.x, item.y);
-    if (d < bestD) {
-      bestD = d;
-      best = item;
-    }
-  }
-  return { item: best, d: bestD };
-}
-
-// A build spot near the player that the world will accept: inside the
-// valley, out of the stream, clear of trees, rocks, walls and fires.
-function pickSpot(world, cx, cy) {
-  const offsets = [
-    [80, 0], [-80, 0], [0, 80], [0, -80],
-    [80, 80], [-80, 80], [80, -80], [-80, -80], [110, 30], [-110, -30],
-  ];
-  for (const [dx, dy] of offsets) {
-    const x = cx + dx;
-    const y = cy + dy;
-    if (x < 40 || x > VALLEY.width - 40 || y < 40 || y > VALLEY.height - 40) continue;
-    if (inStream(world.stream, x, y)) continue;
-    if (dist(x, y, world.player.x, world.player.y) < 34) continue;
-    if (world.trees.some((t) => dist(x, y, t.x, t.y) < 44)) continue;
-    if (world.rocks.some((r) => dist(x, y, r.x, r.y) < 40)) continue;
-    if (world.walls.some((w) => dist(x, y, w.x, w.y) < 44)) continue;
-    if (world.fires.some((f) => dist(x, y, f.x, f.y) < 60)) continue;
-    return { x, y };
-  }
-  return null;
-}
-
-function wallSpot(world) {
-  const f = world.fires[0];
-  if (!f) return null;
-  const offsets = [[70, 45], [-70, 45], [70, -45], [-70, -45], [95, 0], [-95, 0], [0, 95], [0, -95]];
-  for (const [dx, dy] of offsets) {
-    const x = f.x + dx;
-    const y = f.y + dy;
-    if (x < 40 || x > VALLEY.width - 40 || y < 40 || y > VALLEY.height - 40) continue;
-    if (inStream(world.stream, x, y)) continue;
-    if (dist(x, y, world.player.x, world.player.y) < 34) continue;
-    if (world.trees.some((t) => dist(x, y, t.x, t.y) < 44)) continue;
-    if (world.rocks.some((r) => dist(x, y, r.x, r.y) < 40)) continue;
-    if (world.walls.some((w) => dist(x, y, w.x, w.y) < 44)) continue;
-    if (world.fires.some((ff) => dist(x, y, ff.x, ff.y) < 60)) continue;
-    return { x, y };
-  }
-  return null;
-}
-
-// Exported for headless checks: one autopilot decision for this step.
-export function decide(world, scene, mem) {
+function nearestRes(world, kinds) {
   const p = world.player;
-  const input = { mx: 0, my: 0, swing: false, eat: false };
-  const go = (tx, ty, arrive) => {
-    const d = dist(p.x, p.y, tx, ty);
-    if (d <= arrive) return true;
-    let dx = (tx - p.x) / d;
-    let dy = (ty - p.y) / d;
-    if (mem.unstick > 0) {
-      mem.unstick -= STEP;
-      const px = -dy * mem.side;
-      const py = dx * mem.side;
-      dx = (dx + px) * 0.7071;
-      dy = (dy + py) * 0.7071;
-    } else if (d < mem.lastD - 2) {
-      mem.lastD = d;
-      mem.stuckT = 0;
-    } else {
-      mem.stuckT += STEP;
-      if (mem.stuckT > 0.6) {
-        mem.unstick = 0.5;
-        mem.side = mem.side === 1 ? -1 : 1;
-        mem.stuckT = 0;
-        mem.lastD = Infinity;
-      }
-    }
-    input.mx = dx;
-    input.my = dy;
-    return false;
-  };
-  const swingAt = (tx, ty) => {
-    input.swing = true;
-    input.swingAngle = Math.atan2(ty - p.y, tx - p.x);
-  };
+  let best = null, bd = 1e9;
+  for (const r of world.resources) {
+    if (r.depleted || r.gone || !kinds.includes(r.kind)) continue;
+    const d = dist(p.x, p.y, r.x, r.y);
+    if (d < bd) { bd = d; best = r; }
+  }
+  return best;
+}
 
-  // 1. Fight: a wolf close by is always the priority.
-  const wolf = nearest(world.wolves, p.x, p.y);
-  if (wolf.item && wolf.d < 170) {
-    if (wolf.d < 55) swingAt(wolf.item.x, wolf.item.y);
-    else go(wolf.item.x, wolf.item.y, 45);
+function nearestEnemy(world, maxD) {
+  const p = world.player;
+  let best = null, bd = maxD;
+  for (const e of world.enemies) {
+    const d = dist(p.x, p.y, e.x, e.y);
+    if (d < bd) { bd = d; best = e; }
+  }
+  return best;
+}
+
+function fireOf(world) {
+  return world.buildings.find(b => b.kind === 'campfire' && b.lit) || null;
+}
+
+// One autopilot tick. S is mutable scene state.
+export function autopilot(world, scene, S) {
+  const p = world.player;
+  const input = { mx: 0, my: 0, sprint: false, click: false, clickX: 0, clickY: 0,
+                  eat: false, cook: false, craft: null, pause: false, build: null };
+  // A build issued last tick lands during stepWorld: if the queued kind's
+  // count grew since the last snapshot, advance the queue.
+  if (S.buildQueue.length > 0) {
+    const kind = S.buildQueue[0];
+    const now = world.buildings.filter(b => b.kind === kind).length;
+    if (now > (S.lastBuilt[kind] || 0)) S.buildQueue.shift();
+  }
+  S.lastBuilt = {};
+  for (const b of world.buildings) S.lastBuilt[b.kind] = (S.lastBuilt[b.kind] || 0) + 1;
+  const moveTo = (tx, ty, sprint) => {
+    const dx = tx - p.x, dy = ty - p.y, d = Math.hypot(dx, dy);
+    if (d < 10) return false;
+    if (S.detourT > 0) {
+      S.detourT--;
+      const px = -dy / d * S.detourDir, py = dx / d * S.detourDir;
+      input.mx = px; input.my = py;
+    } else {
+      input.mx = dx / d; input.my = dy / d;
+    }
+    input.sprint = !!sprint && p.stamina > 25;
+    return true;
+  };
+  const swingAt = (tx, ty) => { input.click = true; input.clickX = tx; input.clickY = ty; };
+
+  // Stuck detection: barely moved while chasing a target.
+  const moved = dist(p.x, p.y, S.lastX, S.lastY);
+  if (world.time - S.lastT > 1.5) {
+    if (moved < 6 && S.hasTarget) {
+      S.detourT = 50;
+      S.detourDir = -S.detourDir;
+    }
+    S.lastX = p.x; S.lastY = p.y; S.lastT = world.time;
+  }
+
+  // Eat when hungry or hurt (berries first via eatBest).
+  if ((p.hunger < 45 || p.hp < 50) && (p.inv.berry > 0 || p.inv.cookedMeat > 0 || p.inv.cookedFish > 0)) {
+    input.eat = true;
+  }
+
+  // Combat: nearest foe close by — chase and swing; retreat to the fire if hurt.
+  // Wolves and bandits are engaged freely; bears only when healthy (they hit hard).
+  const foe = nearestEnemy(world, 200);
+  const engage = foe && (scene === 'night' || scene === 'dawn' || dayPhase(world).name === 'night') &&
+    (foe.kind !== 'bear' || p.hp > 70) && (foe.kind === 'wolf' || foe.kind === 'bandit' || p.hp > 55);
+  if (engage) {
+    S.hasTarget = true;
+    if (p.hp < 35) {
+      const f = fireOf(world);
+      if (f) moveTo(f.x, f.y);
+    } else {
+      const d = dist(p.x, p.y, foe.x, foe.y);
+      if (d < 55) swingAt(foe.x, foe.y);
+      else moveTo(foe.x, foe.y, true);
+    }
     return input;
   }
-  // 2. Eat when hungry and carrying berries.
-  if (p.hunger < 35 && world.inv.berry > 0) input.eat = true;
 
-  // 3. Gather what the scene still needs.
-  const need = scene.need;
-  if (world.inv.wood < need.wood) {
-    const t = nearest(world.trees, p.x, p.y);
-    if (t.item) {
-      if (t.d < 50) swingAt(t.item.x, t.item.y);
-      else go(t.item.x, t.item.y, 42);
-      return input;
-    }
-  }
-  if (world.inv.stone < need.stone) {
-    const r = nearest(world.rocks, p.x, p.y);
-    if (r.item) {
-      if (r.d < 50) swingAt(r.item.x, r.item.y);
-      else go(r.item.x, r.item.y, 42);
-      return input;
-    }
-  }
-  if (world.inv.berry < need.berry) {
-    const b = nearest(world.bushes, p.x, p.y, (bush) => bush.berries > 0);
-    if (b.item) {
-      if (b.d < 50) swingAt(b.item.x, b.item.y);
-      else go(b.item.x, b.item.y, 42);
-      return input;
-    }
+  // Fire discipline: if the campfire burned out (and this is not the pure
+  // gathering day scene), rebuild it before anything else.
+  if (scene !== 'day' && !fireOf(world) && !S.buildQueue.includes('campfire')) {
+    S.buildQueue.unshift('campfire');
+    S.needs = { wood: Math.max(S.needs.wood || 0, 5), stone: Math.max(S.needs.stone || 0, 3), berry: S.needs.berry || 0 };
   }
 
-  // 4. Build: campfire, then a wall beside it.
-  if (scene.build) {
-    if (world.fires.length === 0) {
-      if (!mem.fireSpot) mem.fireSpot = pickSpot(world, p.x, p.y);
-      if (mem.fireSpot) {
-        // Stop 42 px out: tryBuild refuses a spot closer than 34 px.
-        if (go(mem.fireSpot.x, mem.fireSpot.y, 42)) {
-          input.build = 'campfire';
-          input.buildX = mem.fireSpot.x;
-          input.buildY = mem.fireSpot.y;
+  // Build queue: try each spot until one sticks.
+  if (S.buildQueue.length > 0) {
+    const kind = S.buildQueue[0];
+    const def = BUILD_DEFS[kind];
+    const afford = Object.entries(def.cost).every(([k, v]) => (p.inv[k] || 0) >= v);
+    if (afford) {
+      S.hasTarget = true;
+      for (const [dx, dy] of BUILD_SPOTS[kind]) {
+        const bx = p.x + dx, by = p.y + dy;
+        if (spotFree(world, kind, bx, by)) {
+          input.build = kind; input.click = true; input.clickX = bx; input.clickY = by;
+          return input;
         }
-        return input;
       }
+      // No free spot nearby: step aside and retry next tick.
+      moveTo(p.x + 60, p.y + 40);
+      return input;
     }
-    if (world.walls.length === 0) {
-      if (!mem.wallSpot) mem.wallSpot = wallSpot(world);
-      if (mem.wallSpot) {
-        if (go(mem.wallSpot.x, mem.wallSpot.y, 42)) {
-          input.build = 'wall';
-          input.buildX = mem.wallSpot.x;
-          input.buildY = mem.wallSpot.y;
-        }
-        return input;
-      }
-    }
+    // Cannot afford yet: fall through to gathering.
   }
 
-  // 5. Guard: stand by the fire (or where the player is) and wait.
-  if (world.fires.length > 0) {
-    const f = world.fires[0];
+  // Gathering: pick the nearest resource that still serves a need.
+  const need = S.needs;
+  const kinds = [];
+  if ((p.inv.wood || 0) < (need.wood || 0)) kinds.push('pine', 'oak');
+  if ((p.inv.stone || 0) < (need.stone || 0)) kinds.push('rock');
+  if ((p.inv.berry || 0) < (need.berry || 0)) kinds.push('bush');
+  if ((p.inv.berry || 0) < 2 && dayPhase(world).name !== 'night') kinds.push('bush'); // keep food topped up
+  if (kinds.length === 0 && scene === 'build' && world.buildings.filter(b => b.kind === 'campfire').length === 0) {
+    kinds.push('pine', 'oak');
+  }
+  const target = kinds.length ? nearestRes(world, kinds) : null;
+  if (target) {
+    S.hasTarget = true;
+    const d = dist(p.x, p.y, target.x, target.y);
+    if (d < 50) swingAt(target.x, target.y);
+    else moveTo(target.x, target.y, d > 260);
+    return input;
+  }
+
+  // Nothing to gather: stand by the fire (or spawn) and wait for the phase.
+  S.hasTarget = false;
+  const f = fireOf(world);
+  if (f) {
     const d = dist(p.x, p.y, f.x, f.y);
-    if (d > 70) go(f.x + 60, f.y + 30, 10);
+    if (d > 46) moveTo(f.x, f.y);
   }
   return input;
 }
 
-export function stageShot(name, seed = 1) {
-  const scene = SCENES[name] || SCENES.day;
-  const world = createWorld(seed);
-  const mem = { unstick: 0, stuckT: 0, lastD: Infinity, side: 1, fireSpot: null, wallSpot: null };
-  const limit = (scene.untilDay - 1) * DAY_SECONDS + scene.untilTime;
-  const steps = Math.round(limit / STEP);
-  for (let i = 0; i < steps; i += 1) {
-    if (world.over || world.won) break;
-    stepWorld(world, STEP, decide(world, scene, mem));
-    // Night: stop early once a live wolf is framed clear of the HUD and
-    // at least one pelt is already in the inventory.
-    if (scene.minTime !== undefined && world.time >= scene.minTime && world.stats.kills >= 1) {
-      const camX = Math.min(VALLEY.width - 1280, Math.max(0, world.player.x - 640));
-      const camY = Math.min(VALLEY.height - 480, Math.max(0, world.player.y - 240));
-      const framed = world.wolves.some((w) => {
-        const sx = w.x - camX;
-        const sy = w.y - camY;
-        return sx > 120 && sx < 1160 && sy > 90 && sy < 420;
+function scenePlan(scene) {
+  if (scene === 'day') return {
+    needs: { wood: 8, stone: 4, berry: 4 }, buildQueue: [],
+    stop: (w) => {
+      const p = w.player;
+      return p.inv.wood >= 8 && p.inv.stone >= 4 && p.inv.berry >= 4 && w.time > 20;
+    },
+  };
+  if (scene === 'build') return {
+    needs: { wood: 19, stone: 7 }, buildQueue: ['campfire', 'wall', 'torch'],
+    stop: (w) => {
+      const kinds = w.buildings.map(b => b.kind);
+      return kinds.includes('campfire') && kinds.includes('wall') && kinds.includes('torch') &&
+        dayPhase(w).name === 'dusk' && w.time > 86;
+    },
+  };
+  if (scene === 'night') return {
+    needs: { wood: 11, stone: 3, berry: 4 }, buildQueue: ['campfire'],
+    stop: (w) => {
+      if (dayPhase(w).name !== 'night') return false;
+      if ((w.player.inv.pelt || 0) < 1) return false;
+      // A live wolf framed clear of the HUD (below stats, above inventory).
+      const camX = clamp(w.player.x - 640, 0, 2560 - 1280);
+      const camY = clamp(w.player.y - 240, 0, 1600 - 480);
+      return w.enemies.some(e => {
+        const sx = e.x - camX, sy = e.y - camY;
+        return sx > 240 && sx < 1040 && sy > 155 && sy < 395;
       });
-      if (framed) break;
+    },
+  };
+  // dawn
+  return {
+    needs: { wood: 11, stone: 3, berry: 4 }, buildQueue: ['campfire', 'torch'],
+    stop: (w) => w.day >= 2 && dayPhase(w).name === 'dawn' && w.time > 128,
+  };
+}
+
+export function newPilotState(scene) {
+  const plan = scenePlan(scene);
+  return {
+    needs: { ...plan.needs }, buildQueue: [...plan.buildQueue],
+    lastX: 1280, lastY: 700, lastT: 0,
+    detourT: 0, detourDir: 1, hasTarget: false, lastBuilt: {},
+  };
+}
+
+export function stageShot(seed, scene) {
+  const world = createWorld(seed);
+  const plan = scenePlan(scene);
+  const S = {
+    needs: { ...plan.needs }, buildQueue: [...plan.buildQueue],
+    lastX: world.player.x, lastY: world.player.y, lastT: 0,
+    detourT: 0, detourDir: 1, hasTarget: false, lastBuilt: {},
+  };
+  // Campfire first for build/night/dawn: gather its cost, build, then the rest.
+  const maxSteps = 42000;
+  let steps = 0;
+  while (steps++ < maxSteps) {
+    const input = autopilot(world, scene, S);
+    stepWorld(world, input, DT);
+    if (world.over) return { ok: false, reason: 'player died: ' + world.overReason, world, steps };
+    if (world.won) return { ok: false, reason: 'game won early', world, steps };
+    // Once the campfire is up, keep topping up wood for later builds.
+    if (plan.stop(world)) {
+      return { ok: true, world, steps, summary: summarize(world) };
     }
   }
-  return { world, screen: SCREEN_PLAY };
+  return { ok: false, reason: 'max steps reached', world, steps };
+}
+
+function summarize(world) {
+  const p = world.player;
+  return {
+    t: +world.time.toFixed(1), day: world.day, phase: dayPhase(world).name,
+    weather: world.weather, score: world.score,
+    hp: Math.round(p.hp), hunger: Math.round(p.hunger),
+    inv: { ...p.inv },
+    buildings: world.buildings.map(b => b.kind),
+    enemies: world.enemies.map(e => e.kind + ':' + Math.round(e.hp)),
+    kills: world.stats.kills, light: +lightLevel(world).toFixed(2),
+  };
+}
+
+export function stageAllShots(seed) {
+  const out = {};
+  for (const s of SCENES) out[s.shot] = stageShot(seed, s.shot);
+  return out;
 }
