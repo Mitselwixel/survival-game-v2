@@ -1,573 +1,923 @@
-// Emberfall Vale III — simulation. Deterministic: all randomness comes from
-// the seeded RNG on the world object. No DOM, no Math.random, no Date.
-// Fixed timestep 1/60 s. The renderer only reads this state.
-import { mulberry32, makeNoise, hash2, clamp, dist, lerp } from './rng.js';
+// Cinderwild — the game's rules and state, with no drawing and no browser in
+// it: the lantern-keeper, the valley's resources, needs, crafting, building,
+// farming, fishing, cooking, weather, foes, the wandering trader, quests and
+// the five-night win condition. step() advances one fixed 1/60 s step and
+// returns what happened as bit flags, so the caller can react (sounds, HUD)
+// without the world knowing about screens or sound. Nothing here allocates
+// after createWorld returns, and the only randomness is the seeded RNG:
+// no Math.random, no Date in the simulation.
+import { BUILD, BUILD_ORDER, CRAFT, DAY_LENGTH, DAYS_TO_WIN, ENEMY, FIELD, NEEDS, NODE, PLAYER, RECIPES, SCORE, WORLD } from './config.js';
 
-export const WORLD_W = 2560;
-export const WORLD_H = 1600;
-export const VIEW_W = 1280;
-export const VIEW_H = 480;
-export const DAY_LEN = 120;          // seconds per day
-export const WIN_DAY = 6;            // survive to the dawn of day 6
-export const DT = 1 / 60;
+export const EVENT_SWING = 1;
+export const EVENT_PICKUP = 2;
+export const EVENT_EAT = 4;
+export const EVENT_COOK = 8;
+export const EVENT_CRAFT = 16;
+export const EVENT_BUILD = 32;
+export const EVENT_KILL = 64;
+export const EVENT_HIT = 128;
+export const EVENT_QUEST = 256;
+export const EVENT_OVER = 512;
+export const EVENT_WIN = 1024;
+export const EVENT_BITE = 2048;
+export const EVENT_CATCH = 4096;
+export const EVENT_TRADE = 8192;
+export const EVENT_SPLASH = 16384;
+export const EVENT_HOWl = 32768;
 
-export const BUILD_DEFS = {
-  campfire: { name: 'Campfire', key: '1', cost: { wood: 5, stone: 3 }, r: 16 },
-  wall:     { name: 'Wall',     key: '2', cost: { wood: 4 }, r: 18 },
-  torch:    { name: 'Torch',    key: '3', cost: { wood: 2 }, r: 10 },
-  trap:     { name: 'Trap',     key: '4', cost: { wood: 3, iron: 1 }, r: 14 },
-  shelter:  { name: 'Shelter',  key: '5', cost: { wood: 8, stone: 4 }, r: 26 },
-  plot:     { name: 'Farm plot', key: '6', cost: { wood: 2 }, r: 16 },
-};
-export const BUILD_ORDER = ['campfire', 'wall', 'torch', 'trap', 'shelter', 'plot'];
+export const PHASE_DAWN = 'dawn';
+export const PHASE_DAY = 'day';
+export const PHASE_DUSK = 'dusk';
+export const PHASE_NIGHT = 'night';
 
-export const CRAFT_DEFS = {
-  axe:   { name: 'Iron axe',    key: 'Q', cost: { iron: 2, wood: 3 } },
-  rod:   { name: 'Fishing rod', key: 'R', cost: { wood: 2, iron: 1 } },
-  armor: { name: 'Hide armor',  key: 'T', cost: { pelt: 3 } },
-  pot:   { name: 'Cooking pot', key: 'Y', cost: { iron: 2, stone: 2 } },
-};
+const TAU = Math.PI * 2;
 
-const QUESTS = [
-  { text: 'Gather 8 wood', kind: 'wood', target: 8 },
-  { text: 'Build a shelter', kind: 'shelter', target: 1 },
-  { text: 'Cook 2 meals', kind: 'cook', target: 2 },
-  { text: 'Catch 2 fish', kind: 'fish', target: 2 },
-  { text: 'Drive off 3 foes', kind: 'kill', target: 3 },
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+function dist(ax, ay, bx, by) { const dx = bx - ax; const dy = by - ay; return Math.sqrt(dx * dx + dy * dy); }
+function len(x, y) { return Math.sqrt(x * x + y * y); }
+
+// The lake and the winding stream, as circles the renderer draws and the
+// simulation tests for "in water" and fishing.
+export const LAKE = { x: 560, y: 1180, rx: 330, ry: 205 };
+export const STREAM = [
+  { x: 820, y: 1000, r: 52 }, { x: 1010, y: 880, r: 48 }, { x: 1180, y: 760, r: 46 },
+  { x: 1360, y: 640, r: 48 }, { x: 1560, y: 560, r: 50 }, { x: 1780, y: 500, r: 48 },
+  { x: 1990, y: 430, r: 50 }, { x: 2180, y: 340, r: 52 }, { x: 2330, y: 230, r: 55 },
 ];
-
-const ENEMY_DEFS = {
-  wolf:   { hp: 75,  speed: 96,  dmg: 10, fireAvoid: 150, score: 50, drop: { pelt: 1 } },
-  bear:   { hp: 220, speed: 62,  dmg: 22, fireAvoid: 90,  score: 50, drop: { meat: 3, pelt: 1 } },
-  bandit: { hp: 60,  speed: 132, dmg: 12, fireAvoid: 0,   score: 50, drop: { iron: 2, cookedMeat: 1 } },
-};
-
-const FOOD = {
-  berry:      { hunger: 30, hp: 6 },
-  cookedMeat: { hunger: 48, hp: 12 },
-  cookedFish: { hunger: 42, hp: 10 },
-  cookedMush: { hunger: 34, hp: 8 },
-  cookedVeg:  { hunger: 36, hp: 8 },
-  veg:        { hunger: 14, hp: 2 },
-  fish:       { hunger: 12, hp: 0 },
-  mushroom:   { hunger: 12, hp: -5 },
-  meat:       { hunger: 15, hp: -8 },
-};
-
-// ---- terrain -------------------------------------------------------------
-export function streamY(world, x) {
-  return 820 + 170 * Math.sin(x / 430 + world.streamPhase) + 55 * Math.sin(x / 173 + world.streamPhase * 2.7);
-}
-export function isWater(world, x, y) {
-  const dx = (x - 2050) / 330, dy = (y - 1260) / 205;
-  if (dx * dx + dy * dy < 1) return true;                       // lake (SE)
-  return Math.abs(y - streamY(world, x)) < 34;                  // stream
-}
-export function biomeAt(world, x, y) {
-  if (isWater(world, x, y)) return 'water';
-  if (x > 1830 && y < 680 && world.noise(x * 0.004, y * 0.004) > 0.34) return 'mountain';
-  const n = world.noise(x * 0.0045, y * 0.0045);
-  if (n > 0.58) return 'forest';
-  if (n < 0.40) return 'meadow';
-  return 'grove';
-}
-export function dayPhase(world) {
-  const t = world.time % DAY_LEN;
-  if (t < 15) return { name: 'dawn', t };
-  if (t < 75) return { name: 'day', t };
-  if (t < 95) return { name: 'dusk', t };
-  return { name: 'night', t };
-}
-// 1 = full daylight, 0 = deep night.
-export function lightLevel(world) {
-  const { name, t } = dayPhase(world);
-  if (name === 'day') return 1;
-  if (name === 'dawn') return lerp(0.35, 1, t / 15);
-  if (name === 'dusk') return lerp(1, 0.38, (t - 75) / 20);
-  return 0.38;
-}
-
-// ---- world creation ------------------------------------------------------
-export function createWorld(seed) {
-  const rng = mulberry32(seed);
-  const world = {
-    seed, rng, time: 0, day: 1, won: false, over: false, overReason: '',
-    noise: makeNoise(seed * 7919 + 13),
-    streamPhase: rng() * 6.28,
-    weather: 'clear', weatherT: 0, lightningT: 0,
-    score: 0,
-    stats: { gathered: 0, kills: 0, built: 0, cooked: 0, fished: 0, quests: 0, woodGathered: 0 },
-    quest: null, questHave: 0,
-    resources: [], enemies: [], buildings: [],
-    log: [],
-    player: {
-      x: 1280, y: 700, dir: 1, hp: 100, hunger: 100, stamina: 100, warmth: 100,
-      swingT: 0, swingCd: 0, hurtT: 0, moving: false, sprinting: false,
-      axe: 1, armor: false, rod: false, pot: false,
-      inv: { wood: 0, stone: 0, berry: 0, herb: 0, mushroom: 0, iron: 0, pelt: 0,
-             meat: 0, fish: 0, veg: 0, seed: 0, cookedMeat: 0, cookedFish: 0,
-             cookedMush: 0, cookedVeg: 0 },
-    },
-    fishing: null,
-    spawnedNight: 0,
-  };
-  scatter(world);
-  setQuest(world);
-  addLog(world, 'Day 1 — gather wood, stone and berries before dark.');
-  return world;
-}
-
-function scatter(world) {
-  const rng = world.rng;
-  const place = (kind, n, ok) => {
-    let put = 0, guard = 0;
-    while (put < n && guard++ < n * 40) {
-      const x = 60 + rng() * (WORLD_W - 120);
-      const y = 60 + rng() * (WORLD_H - 120);
-      if (dist(x, y, 1280, 700) < 130) continue;
-      if (isWater(world, x, y)) continue;
-      if (!ok(world, x, y)) continue;
-      const b = biomeAt(world, x, y);
-      world.resources.push({ kind, x, y, hp: kind === 'bush' || kind === 'herb' || kind === 'mushroom' ? 1 : 3,
-        maxHp: kind === 'bush' || kind === 'herb' || kind === 'mushroom' ? 1 : 3,
-        depleted: false, regrowT: 0, seed: rng() * 1000, biome: b });
-      put++;
-    }
-  };
-  place('pine', 62, (w, x, y) => biomeAt(w, x, y) === 'forest');
-  place('oak', 34, (w, x, y) => biomeAt(w, x, y) !== 'mountain');
-  place('rock', 42, () => true);
-  place('rock', 10, (w, x, y) => biomeAt(w, x, y) === 'mountain');
-  place('bush', 30, (w, x, y) => biomeAt(w, x, y) !== 'mountain');
-  place('herb', 24, (w, x, y) => biomeAt(w, x, y) === 'meadow' || biomeAt(w, x, y) === 'grove');
-  place('mushroom', 20, (w, x, y) => biomeAt(w, x, y) === 'forest');
-  place('iron', 16, (w, x, y) => biomeAt(w, x, y) === 'mountain');
-}
-
-function setQuest(world) {
-  const q = QUESTS[(world.day - 1) % QUESTS.length];
-  world.quest = { ...q };
-  world.questHave = 0;
-  addLog(world, 'Quest — ' + q.text + ' (+150 score)');
-}
-function addLog(world, text) {
-  world.log.push({ t: world.time, text });
-  if (world.log.length > 6) world.log.shift();
-}
-function addScore(world, n) { world.score += n; }
-
-// ---- helpers -------------------------------------------------------------
-function nearestFire(world, x, y, maxD) {
-  let best = null, bd = maxD;
-  for (const b of world.buildings) {
-    if (b.kind !== 'campfire' || !b.lit) continue;
-    const d = dist(x, y, b.x, b.y);
-    if (d < bd) { bd = d; best = b; }
-  }
-  return best;
-}
-function nearShelter(world, x, y) {
-  return world.buildings.some(b => b.kind === 'shelter' && dist(x, y, b.x, b.y) < 70);
-}
-function blockedAt(world, x, y) {
-  if (x < 24 || x > WORLD_W - 24 || y < 24 || y > WORLD_H - 24) return true;
-  for (const r of world.resources) {
-    if (r.depleted) continue;
-    if ((r.kind === 'pine' || r.kind === 'oak' || r.kind === 'rock' || r.kind === 'iron') &&
-        dist(x, y, r.x, r.y) < 18) return true;
-  }
-  for (const b of world.buildings) {
-    if (dist(x, y, b.x, b.y) < BUILD_DEFS[b.kind].r + 8) return true;
-  }
+export function inWater(x, y) {
+  const dx = (x - LAKE.x) / LAKE.rx;
+  const dy = (y - LAKE.y) / LAKE.ry;
+  if (dx * dx + dy * dy <= 1) return true;
+  for (const c of STREAM) { if (dist(x, y, c.x, c.y) < c.r) return true; }
   return false;
 }
-function moveEntity(world, e, dx, dy) {
-  const nx = e.x + dx;
-  if (!blockedAt(world, nx, e.y)) e.x = nx;
-  const ny = e.y + dy;
-  if (!blockedAt(world, e.x, ny)) e.y = ny;
-  e.x = clamp(e.x, 24, WORLD_W - 24);
-  e.y = clamp(e.y, 24, WORLD_H - 24);
+function inDeepWater(x, y) {
+  const dx = (x - LAKE.x) / (LAKE.rx * 0.7);
+  const dy = (y - LAKE.y) / (LAKE.ry * 0.7);
+  return dx * dx + dy * dy <= 1;
 }
-function canAfford(inv, cost) {
-  for (const k in cost) if ((inv[k] || 0) < cost[k]) return false;
-  return true;
-}
-function pay(inv, cost) { for (const k in cost) inv[k] -= cost[k]; }
 
-// ---- player actions ------------------------------------------------------
-function tryBuild(world, kind, x, y) {
-  const p = world.player, def = BUILD_DEFS[kind];
-  if (!canAfford(p.inv, def.cost)) { addLog(world, 'Not enough for ' + def.name + '.'); return false; }
-  if (isWater(world, x, y)) { addLog(world, 'Cannot build on water.'); return false; }
-  if (dist(x, y, p.x, p.y) > 150) { addLog(world, 'Too far to build there.'); return false; }
-  for (const b of world.buildings) if (dist(x, y, b.x, b.y) < def.r + BUILD_DEFS[b.kind].r + 6) return false;
-  for (const r of world.resources) {
-    if (!r.depleted && dist(x, y, r.x, r.y) < def.r + 16) return false;
+const QUESTS = [
+  { type: 'gather', item: 'wood', n: 8, text: 'Gather 8 wood' },
+  { type: 'build', n: 2, text: 'Raise 2 buildings' },
+  { type: 'trade', n: 1, text: 'Trade with the wanderer' },
+  { type: 'cook', n: 3, text: 'Cook 3 meals at the fire' },
+  { type: 'bloodmoon', n: 5, text: 'Drive off 5 foes on the blood moon' },
+];
+
+const ITEM_NAMES = {
+  wood: 'wood', stone: 'stone', iron: 'iron', berry: 'berries', herb: 'herbs',
+  mushroom: 'mushrooms', seed: 'seeds', meat: 'meat', fish: 'fish', honey: 'honey',
+  pelt: 'pelts', arrow: 'arrows', veg: 'vegetables', meal: 'meals', bandage: 'bandages', ember: 'embers',
+};
+
+export function createWorld(random) {
+  const state = {
+    time: 0, day: 1, phase: PHASE_DAWN, light: 0.7, weather: 'clear', fog: false,
+    bloodMoon: false, won: false, over: false, score: 0,
+    player: null, inv: null, crafted: null,
+    nodes: [], buildings: [], enemies: [], arrows: [], floats: [], bursts: [],
+    fishing: null, trader: { x: 2050, y: 1250, active: false, tradeCool: 0 },
+    quest: null, stats: null, spawnQueue: [],
+  };
+
+  function newInventory() {
+    return { wood: 2, stone: 0, iron: 0, berry: 3, herb: 0, mushroom: 0, seed: 1, meat: 0, fish: 0, honey: 0, pelt: 0, arrow: 0, veg: 0, meal: 0, bandage: 0, ember: 0 };
   }
-  pay(p.inv, def.cost);
-  const b = { kind, x, y, hp: 100, lit: kind === 'campfire' || kind === 'torch',
-              fuel: kind === 'campfire' ? 300 : 0, t: 0, caught: false, planted: false, growth: 0 };
-  world.buildings.push(b);
-  world.stats.built++;
-  addScore(world, 25);
-  questProgress(world, 'shelter', kind === 'shelter' ? 1 : 0);
-  addLog(world, 'Built a ' + def.name + '.');
-  return true;
-}
 
-function tryCraft(world, kind) {
-  const p = world.player, def = CRAFT_DEFS[kind];
-  if (kind === 'axe' && p.axe >= 2) return;
-  if (kind === 'rod' && p.rod) return;
-  if (kind === 'armor' && p.armor) return;
-  if (kind === 'pot' && p.pot) return;
-  if (!canAfford(p.inv, def.cost)) { addLog(world, 'Not enough for ' + def.name + '.'); return; }
-  pay(p.inv, def.cost);
-  if (kind === 'axe') p.axe = 2;
-  if (kind === 'rod') p.rod = true;
-  if (kind === 'armor') p.armor = true;
-  if (kind === 'pot') p.pot = true;
-  addScore(world, 20);
-  addLog(world, 'Crafted: ' + def.name + '.');
-}
-
-function eatBest(world) {
-  const p = world.player;
-  if (p.hp < 45 && p.inv.herb > 0) {
-    p.inv.herb--; p.hp = clamp(p.hp + 22, 0, 100);
-    addLog(world, 'Used a herb (+22 health).'); return;
-  }
-  const order = ['cookedMeat', 'cookedFish', 'cookedVeg', 'cookedMush', 'berry', 'veg', 'fish', 'mushroom', 'meat'];
-  for (const k of order) {
-    if (p.inv[k] > 0) {
-      p.inv[k]--;
-      const f = FOOD[k];
-      p.hunger = clamp(p.hunger + f.hunger, 0, 100);
-      p.hp = clamp(p.hp + f.hp, 0, 100);
-      addLog(world, 'Ate ' + k + ' (+' + f.hunger + ' food).');
-      return;
+  function scatter(kind, count, opts) {
+    const def = NODE[kind];
+    let placed = 0;
+    let guard = 0;
+    while (placed < count && guard < count * 40) {
+      guard += 1;
+      const x = 70 + random() * (WORLD.width - 140);
+      const y = 70 + random() * (WORLD.height - 140);
+      if (opts && opts.avoid && dist(x, y, opts.avoid.x, opts.avoid.y) < opts.avoid.r) continue;
+      if (inWater(x, y)) continue;
+      if (opts && opts.region && !opts.region(x, y)) continue;
+      let ok = true;
+      for (const n of state.nodes) { if (dist(x, y, n.x, n.y) < 52) { ok = false; break; } }
+      if (!ok) continue;
+      state.nodes.push({ kind, x, y, hits: def.hits, maxHits: def.hits, regrow: 0, r: def.radius });
+      placed += 1;
     }
   }
-  addLog(world, 'Nothing to eat.');
-}
 
-function cookAtFire(world) {
-  const p = world.player;
-  const fire = nearestFire(world, p.x, p.y, 95);
-  if (!fire) { addLog(world, 'Need a lit campfire nearby to cook.'); return; }
-  const inv = p.inv;
-  const tryCook = (raw, cooked) => {
-    if (inv[raw] > 0) { inv[raw]--; inv[cooked]++; world.stats.cooked++; addScore(world, 10);
-      questProgress(world, 'cook', 1); addLog(world, 'Cooked ' + cooked + '.'); return true; }
+  function placeNode(kind, x, y) {
+    const def = NODE[kind];
+    state.nodes.push({ kind, x, y, hits: def.hits, maxHits: def.hits, regrow: 0, r: def.radius });
+  }
+
+  function generate() {
+    state.nodes = [];
+    state.buildings = [];
+    state.enemies = [];
+    state.arrows = [];
+    const spawn = { x: 1280, y: 800, r: 300 };
+    // The home clearing: a lit campfire, and the first resources a few steps away.
+    state.buildings.push({ kind: 'fire', x: 1372, y: 756, fuel: BUILD.fire.fuelMax, lit: true, t: 0, growth: 0, planted: false, seed: 0 });
+    placeNode('pine', 1180, 690); placeNode('pine', 1150, 880); placeNode('oak', 1420, 900);
+    placeNode('bush', 1240, 700); placeNode('bush', 1440, 830); placeNode('rock', 1300, 920);
+    placeNode('herb', 1210, 840);
+    scatter('pine', 88, { avoid: spawn });
+    scatter('oak', 38, { avoid: spawn });
+    scatter('rock', 52, { avoid: spawn });
+    scatter('iron', 24, { avoid: spawn, region: (x, y) => x > 1850 || y < 320 });
+    scatter('bush', 52, { avoid: spawn });
+    scatter('herb', 38, { avoid: spawn });
+    scatter('shroom', 30, { avoid: spawn, region: (x, y) => y > 900 || x < 900 });
+    scatter('pumpkin', 16, { avoid: spawn, region: (x, y) => x > 1400 && y > 1000 });
+    scatter('hive', 6, { avoid: spawn });
+    // Three ruined shrines, each with a chest of salvaged iron and arrows.
+    placeNode('chest', 2050, 1180); placeNode('chest', 420, 420); placeNode('chest', 2190, 1330);
+  }
+
+  function reset() {
+    state.time = 0; state.day = 1; state.phase = PHASE_DAWN; state.light = 0.7;
+    state.weather = 'clear'; state.fog = false; state.bloodMoon = false;
+    state.won = false; state.over = false; state.score = 0;
+    state.player = {
+      x: 1280, y: 800, face: 1, hp: 100, hunger: 100, stamina: 100, warmth: 100,
+      swingT: 0, cookT: 0, invuln: 0, sprinting: false, moving: false, inWater: false,
+      swingAnim: 0, hurtT: 0, walkPhase: 0,
+    };
+    state.inv = newInventory();
+    state.crafted = { axe: false, rod: false, armor: false, pot: false, bow: false, lantern: false };
+    state.floats = []; state.bursts = []; state.fishing = null;
+    state.trader = { x: 2050, y: 1250, active: false, tradeCool: 0 };
+    state.quest = { ...QUESTS[0], have: 0, done: false };
+    state.buildFailT = -10;
+    state.stats = { gathered: 0, kills: 0, wispKills: 0, built: 0, cooked: 0, fished: 0, quests: 0, chests: 0, trades: 0, daysSurvived: 0 };
+    state.spawnQueue = [];
+    generate();
+  }
+
+  function addFloat(x, y, text, color) {
+    if (state.floats.length > 24) state.floats.shift();
+    state.floats.push({ x, y, text, color: color || '#f5ead2', t: 0, life: 1.6 });
+  }
+  function addBurst(x, y, kind) {
+    if (state.bursts.length > 40) state.bursts.shift();
+    state.bursts.push({ x, y, kind, t: 0 });
+  }
+  function addScore(n) { state.score += n; }
+  function give(item, n) {
+    state.inv[item] = (state.inv[item] || 0) + n;
+    state.stats.gathered += n;
+    addScore(n * SCORE.perGather);
+    questProgress('gather', item, n);
+  }
+  function canAfford(cost) {
+    for (const k in cost) { if ((state.inv[k] || 0) < cost[k]) return false; }
+    return true;
+  }
+  function pay(cost) {
+    for (const k in cost) state.inv[k] -= cost[k];
+  }
+  function costText(cost) {
+    return Object.keys(cost).map((k) => `${cost[k]} ${ITEM_NAMES[k] || k}`).join(' + ');
+  }
+
+  function phaseOf(t) {
+    const tod = t % DAY_LENGTH;
+    if (tod < 15) return PHASE_DAWN;
+    if (tod < 75) return PHASE_DAY;
+    if (tod < 90) return PHASE_DUSK;
+    return PHASE_NIGHT;
+  }
+  function lightOf(t) {
+    const tod = t % DAY_LENGTH;
+    if (tod < 15) return 0.55 + (tod / 15) * 0.4;
+    if (tod < 75) return 1;
+    if (tod < 90) return 1 - ((tod - 75) / 15) * 0.62;
+    return state.bloodMoon ? 0.32 : 0.22;
+  }
+
+  function nearestFire(x, y) {
+    // The nearest campfire, lit or out (a dead fire can be relit with wood).
+    let best = null; let bd = 1e9;
+    for (const b of state.buildings) {
+      if (b.kind !== 'fire') continue;
+      const d = dist(x, y, b.x, b.y);
+      if (d < bd) { bd = d; best = b; }
+    }
+    return best ? { b: best, d: bd } : null;
+  }
+  function nearShelter(x, y) {
+    for (const b of state.buildings) {
+      if (b.kind === 'shelter' && dist(x, y, b.x, b.y) < 120) return true;
+    }
     return false;
-  };
-  if (tryCook('meat', 'cookedMeat')) return;                 // roast on a stick
-  if (p.pot) {
-    if (tryCook('fish', 'cookedFish')) return;
-    if (tryCook('mushroom', 'cookedMush')) return;
-    if (tryCook('veg', 'cookedVeg')) return;
-  } else if (inv.fish > 0 || inv.mushroom > 0 || inv.veg > 0) {
-    addLog(world, 'A cooking pot is needed for that (craft with Y).');
-  } else addLog(world, 'Nothing raw to cook.');
-}
-
-function harvest(world, r) {
-  const p = world.player, rng = world.rng;
-  const give = (k, n) => { p.inv[k] = (p.inv[k] || 0) + n; };
-  let msg = '';
-  if (r.kind === 'pine') { give('wood', 3); msg = '+3 wood'; world.stats.woodGathered += 3; questProgress(world, 'wood', 3); }
-  if (r.kind === 'oak') { give('wood', 4); msg = '+4 wood'; world.stats.woodGathered += 4; questProgress(world, 'wood', 4); }
-  if (r.kind === 'rock') { give('stone', 2); msg = '+2 stone'; }
-  if (r.kind === 'iron') { give('iron', 2); msg = '+2 iron'; }
-  if (r.kind === 'bush') {
-    give('berry', 2); msg = '+2 berries';
-    if (rng() < 0.3) { give('seed', 1); msg += ', +1 seed'; }
   }
-  if (r.kind === 'herb') { give('herb', 1); msg = '+1 herb'; }
-  if (r.kind === 'mushroom') { give('mushroom', 1); msg = '+1 mushroom'; }
-  world.stats.gathered++;
-  addScore(world, 2);
-  addLog(world, msg + '.');
-  if (r.kind === 'bush' || r.kind === 'herb' || r.kind === 'mushroom') {
-    r.depleted = true;
-    r.regrowT = r.kind === 'bush' ? 60 : 90;
-  } else {
-    r.gone = true;
-  }
-}
-
-function swing(world, tx, ty) {
-  const p = world.player;
-  if (p.swingCd > 0) return;
-  p.swingCd = 0.38; p.swingT = 0.28;
-  p.stamina = Math.max(0, p.stamina - 4);
-  const ang = Math.atan2(ty - p.y, tx - p.x);
-  p.dir = Math.cos(ang) >= 0 ? 1 : -1;
-  const range = 58, dmg = p.axe === 2 ? 40 : 25;
-  // Enemies first.
-  let best = null, bd = 1e9;
-  for (const e of world.enemies) {
-    const d = dist(p.x, p.y, e.x, e.y);
-    if (d < range + 10 && d < bd) { bd = d; best = e; }
-  }
-  if (best) {
-    best.hp -= dmg; best.hitT = 0.25;
-    best.x += Math.cos(ang) * 14; best.y += Math.sin(ang) * 14;
-    if (best.hp <= 0) killEnemy(world, best);
-    return;
-  }
-  // Plots / traps.
-  for (const b of world.buildings) {
-    const d = dist(p.x, p.y, b.x, b.y);
-    if (d > 62) continue;
-    if (b.kind === 'plot' && b.planted && b.growth >= 100) {
-      b.planted = false; b.growth = 0; p.inv.veg += 3;
-      addLog(world, 'Harvested +3 vegetables.'); return;
-    }
-    if (b.kind === 'plot' && !b.planted && p.inv.seed > 0) {
-      b.planted = true; b.growth = 0; p.inv.seed--;
-      addLog(world, 'Planted seeds.'); return;
-    }
-    if (b.kind === 'trap' && b.caught) {
-      b.caught = false; b.t = 0; p.inv.meat += 2;
-      addLog(world, 'Trap caught a rabbit: +2 meat.'); return;
+  function wellBuilt() { return state.buildings.some((b) => b.kind === 'well'); }
+  function questProgress(type, item, n) {
+    const q = state.quest;
+    if (q.done || q.type !== type) return;
+    if (item && q.item && q.item !== item) return;
+    q.have += n;
+    if (q.have >= q.n) {
+      q.done = true; q.have = q.n;
+      state.stats.quests += 1;
+      addScore(SCORE.perQuest);
+      state.player.hp = Math.min(100, state.player.hp + 10);
+      addFloat(state.player.x, state.player.y - 30, `Quest done! +${SCORE.perQuest}`, '#f2c94c');
     }
   }
-  // Resources.
-  let br = null; bd = 1e9;
-  for (const r of world.resources) {
-    if (r.depleted || r.gone) continue;
-    const d = dist(p.x, p.y, r.x, r.y);
-    if (d < range && d < bd) { bd = d; br = r; }
-  }
-  if (br) {
-    br.hp -= p.axe === 2 ? 2 : 1;
-    br.hitT = 0.2;
-    if (br.hp <= 0) harvest(world, br);
-  }
-}
 
-function killEnemy(world, e) {
-  const p = world.player;
-  world.enemies.splice(world.enemies.indexOf(e), 1);
-  const def = ENEMY_DEFS[e.kind];
-  for (const k in def.drop) p.inv[k] = (p.inv[k] || 0) + def.drop[k];
-  world.stats.kills++;
-  addScore(world, def.score);
-  questProgress(world, 'kill', 1);
-  addLog(world, 'Drove off a ' + e.kind + ' (+' + def.score + ').');
-}
-
-function questProgress(world, kind, n) {
-  if (!world.quest || world.quest.done || world.quest.kind !== kind) return;
-  world.questHave += n;
-  if (world.questHave >= world.quest.target) {
-    world.quest.done = true;
-    world.stats.quests++;
-    addScore(world, 150);
-    world.player.hp = clamp(world.player.hp + 10, 0, 100);
-    addLog(world, 'Quest complete! +150 score, +10 health.');
+  function spawnEnemy(kind, x, y) {
+    const e = ENEMY[kind];
+    state.enemies.push({
+      kind, x, y, hp: e.hp, maxHp: e.hp, dmg: e.dmg, speed: e.speed,
+      cool: 0, spikeCool: 0, restT: 0, state: 'hunt', tx: x, ty: y, wanderT: 0, chargeT: 0, wob: random() * TAU,
+    });
   }
-}
-
-// ---- night spawns --------------------------------------------------------
-function spawnNight(world) {
-  const rng = world.rng, p = world.player;
-  const wolves = Math.min(2 + world.day, 6);
-  const bears = world.day >= 3 ? (world.day >= 5 ? 2 : 1) : 0;
-  const bandits = world.day >= 4 ? (world.day >= 5 ? 2 : 1) : 0;
-  const spawn = (kind) => {
-    for (let i = 0; i < 12; i++) {
-      const a = rng() * Math.PI * 2, r = 420 + rng() * 260;
-      const x = clamp(p.x + Math.cos(a) * r, 60, WORLD_W - 60);
-      const y = clamp(p.y + Math.sin(a) * r, 60, WORLD_H - 60);
-      if (isWater(world, x, y)) continue;
-      if (dist(x, y, p.x, p.y) < 380) continue;
-      const def = ENEMY_DEFS[kind];
-      world.enemies.push({ kind, x, y, hp: def.hp, maxHp: def.hp, cd: 0, hitT: 0, strafe: rng() < 0.5 ? 1 : -1 });
-      return;
+  function spawnPointNearPlayer(minD, maxD) {
+    for (let tries = 0; tries < 12; tries += 1) {
+      const a = random() * TAU;
+      const d = minD + random() * (maxD - minD);
+      const x = clamp(state.player.x + Math.cos(a) * d, 60, WORLD.width - 60);
+      const y = clamp(state.player.y + Math.sin(a) * d, 60, WORLD.height - 60);
+      if (!inWater(x, y)) return { x, y };
     }
-  };
-  for (let i = 0; i < wolves; i++) spawn('wolf');
-  for (let i = 0; i < bears; i++) spawn('bear');
-  for (let i = 0; i < bandits; i++) spawn('bandit');
-  addLog(world, 'Night ' + world.day + ': something moves in the dark...');
-}
-
-// ---- main step -----------------------------------------------------------
-export function stepWorld(world, input, dt) {
-  if (world.over || world.won) return;
-  const p = world.player;
-  const prevPhase = dayPhase(world).name;
-  world.time += dt;
-
-  // Day rollover.
-  const nd = Math.floor(world.time / DAY_LEN) + 1;
-  if (nd !== world.day) {
-    world.day = nd;
-    if (world.day >= WIN_DAY) {
-      world.won = true;
-      addScore(world, 500);
-      addLog(world, 'Dawn of day 6 — you survived the vale!');
-      return;
-    }
-    addScore(world, 100);
-    setQuest(world);
-    // Weather roll at dawn.
-    const r = world.rng();
-    if (world.day >= 2 && r < 0.32) {
-      world.weather = world.day >= 3 && world.rng() < 0.3 ? 'storm' : 'rain';
-      world.weatherT = 30 + world.rng() * 35;
-      addLog(world, world.weather === 'storm' ? 'A storm rolls in — keep the fire fed.' : 'Rain sets in — the fire burns faster.');
-    } else { world.weather = 'clear'; world.weatherT = 0; }
+    return { x: clamp(state.player.x + 500, 60, WORLD.width - 60), y: state.player.y };
   }
-  // Nightfall spawns.
-  const ph = dayPhase(world);
-  if (prevPhase !== 'night' && ph.name === 'night' && world.spawnedNight !== world.day) {
-    world.spawnedNight = world.day;
-    spawnNight(world);
+  function nightfallSpawns(night) {
+    // Night N: wolves 2+N, bears from night 3, bandits from night 4, wisps on the blood moon.
+    // They den close enough to reach the firelight while the night is young.
+    const wolves = 2 + night;
+    for (let i = 0; i < wolves; i += 1) { const p = spawnPointNearPlayer(380, 620); spawnEnemy('wolf', p.x, p.y); }
+    if (night >= 3) { const p = spawnPointNearPlayer(420, 640); spawnEnemy('bear', p.x, p.y); }
+    if (night >= 4) { for (let i = 0; i < 2; i += 1) { const p = spawnPointNearPlayer(400, 620); spawnEnemy('bandit', p.x, p.y); } }
+    if (night >= 5) { for (let i = 0; i < 4; i += 1) { const p = spawnPointNearPlayer(380, 620); spawnEnemy('wisp', p.x, p.y); } }
   }
-  // Weather clock.
-  if (world.weatherT > 0) {
-    world.weatherT -= dt;
-    if (world.weather === 'storm' && world.rng() < dt * 0.25) world.lightningT = 0.18;
-    if (world.weatherT <= 0) { world.weather = 'clear'; addLog(world, 'The sky clears.'); }
-  }
-  if (world.lightningT > 0) world.lightningT -= dt;
 
-  // --- player movement ---
-  const speed = input.sprint && p.stamina > 1 ? 228 : 150;
-  p.sprinting = !!input.sprint && p.stamina > 1 && (input.mx !== 0 || input.my !== 0);
-  let mx = input.mx || 0, my = input.my || 0;
-  const ml = Math.hypot(mx, my);
-  if (ml > 1) { mx /= ml; my /= ml; }
-  p.moving = ml > 0.1;
-  if (p.moving) {
-    if (mx !== 0) p.dir = mx > 0 ? 1 : -1;
-    let sp = speed;
-    if (isWater(world, p.x, p.y)) sp *= 0.55;
-    moveEntity(world, p, mx * sp * dt, my * sp * dt);
-    if (p.sprinting) p.stamina = Math.max(0, p.stamina - 12 * dt);
-  }
-  if (!p.sprinting) p.stamina = Math.min(100, p.stamina + 9 * dt);
-  if (p.swingCd > 0) p.swingCd -= dt;
-  if (p.swingT > 0) p.swingT -= dt;
-  if (p.hurtT > 0) p.hurtT -= dt;
-
-  // Fishing: moving or clicking cancels; timer completes the catch.
-  if (world.fishing) {
-    const f = world.fishing;
-    if (p.moving || input.click) { world.fishing = null; addLog(world, 'Fishing line pulled away.'); }
+  function rollDawn(day) {
+    // Weather for the new day, and the day's quest.
+    if (day === 1) { state.weather = 'clear'; }
     else {
-      f.t -= dt;
-      if (f.t <= 0) {
-        world.fishing = null;
-        p.inv.fish++;
-        world.stats.fished++;
-        addScore(world, 15);
-        questProgress(world, 'fish', 1);
-        addLog(world, 'Caught a fish! (+1 fish)');
+      const r = random();
+      if (day >= 3 && r < 0.14) state.weather = 'storm';
+      else if (r < 0.45) state.weather = 'rain';
+      else state.weather = 'clear';
+    }
+    state.fog = day >= 2 && random() < 0.25;
+    state.bloodMoon = day === DAYS_TO_WIN;
+    state.quest = { ...QUESTS[Math.min(day - 1, QUESTS.length - 1)], have: 0, done: false };
+    // Dawn breaks the hunt: wolves, bears, bandits and wisps melt back into
+    // the dark. Boars are daytime animals and stay.
+    let fled = 0;
+    for (let i = state.enemies.length - 1; i >= 0; i -= 1) {
+      const e = state.enemies[i];
+      if (e.kind === 'wolf' || e.kind === 'bear' || e.kind === 'bandit' || e.kind === 'wisp') {
+        state.enemies.splice(i, 1);
+        fled += 1;
       }
     }
+    if (fled > 0) addFloat(state.player.x, state.player.y - 52, `Dawn breaks — ${fled} ${fled === 1 ? 'foe flees' : 'foes flee'}!`, '#f2c94c');
+    // Boars wander in by day from day 2.
+    if (day >= 2 && day <= 4) {
+      const n = 1 + Math.floor(random() * 2);
+      for (let i = 0; i < n; i += 1) { const p = spawnPointNearPlayer(420, 700); spawnEnemy('boar', p.x, p.y); }
+    }
+    // The wanderer sets up by the ruins from day 3.
+    state.trader.active = day >= 3;
   }
 
-  // Click: build, fish, or swing.
-  if (input.click && !world.fishing) {
-    if (input.build) tryBuild(world, input.build, input.clickX, input.clickY);
-    else if (p.rod && isWater(world, input.clickX, input.clickY) &&
-             dist(p.x, p.y, input.clickX, input.clickY) < 90) {
-      world.fishing = { x: input.clickX, y: input.clickY, t: 3 + world.rng() * 5, total: 8 };
-      addLog(world, 'Fishing...');
-    } else swing(world, input.clickX, input.clickY);
-  }
-  if (input.eat) eatBest(world);
-  if (input.cook) cookAtFire(world);
-  if (input.craft) tryCraft(world, input.craft);
+  // ---- player actions ----
 
-  // --- needs ---
-  const fire = nearestFire(world, p.x, p.y, 130);
-  const shelter = nearShelter(world, p.x, p.y);
-  p.hunger = Math.max(0, p.hunger - (0.35 + (p.sprinting ? 0.18 : 0)) * dt);
-  if (p.hunger <= 0) p.hp -= 2.2 * dt;
-  // Warmth.
-  let warmRate = 0;
-  if (ph.name === 'day') warmRate = 1.0;
-  if (ph.name === 'night') warmRate = -0.4;
-  if (ph.name === 'dusk') warmRate = -0.15;
-  if (world.weather === 'rain') warmRate -= 0.5;
-  if (world.weather === 'storm') warmRate -= 0.8;
-  if (fire) warmRate = Math.max(warmRate, 6);
-  if (shelter) warmRate = Math.max(warmRate, 4);
-  if (warmRate < 0 && p.armor) warmRate *= 0.7;
-  p.warmth = clamp(p.warmth + warmRate * dt, 0, 100);
-  if (p.warmth <= 0) p.hp -= 1.0 * dt;
-  // Resting regen.
-  if (fire && p.hunger > 50) p.hp = Math.min(100, p.hp + 1.4 * dt);
-  if (shelter && ph.name === 'night') p.hp = Math.min(100, p.hp + 1.0 * dt);
-  if (p.hp <= 0) { p.hp = 0; world.over = true; world.overReason = 'You did not survive the vale.'; return; }
-
-  // --- buildings ---
-  for (const b of world.buildings) {
-    if (b.kind === 'campfire' && b.lit) {
-      const burn = world.weather === 'storm' ? 2.5 : world.weather === 'rain' ? 2 : 1;
-      b.fuel -= burn * dt;
-      if (b.fuel <= 0) { b.lit = false; b.fuel = 0; addLog(world, 'The campfire burned out!'); }
+  function nearestTarget(x, y, aimX, aimY, maxD) {
+    // Nearest node or enemy to the aim point, within reach of the player.
+    let best = null; let bd = 1e9; let bestKind = '';
+    for (const n of state.nodes) {
+      if (n.hits <= 0) continue;
+      const d = dist(x, y, n.x, n.y);
+      if (d > maxD) continue;
+      const aim = dist(aimX, aimY, n.x, n.y);
+      const score = aim + d * 0.2;
+      if (score < bd) { bd = score; best = n; bestKind = 'node'; }
     }
-    if (b.kind === 'trap' && !b.caught) {
-      b.t += dt;
-      if (b.t >= 60) { b.caught = true; addLog(world, 'Something is in the trap!'); }
+    for (const e of state.enemies) {
+      const d = dist(x, y, e.x, e.y);
+      if (d > maxD) continue;
+      const aim = dist(aimX, aimY, e.x, e.y);
+      const score = aim + d * 0.2 - 40; // foes are preferred: defence first
+      if (score < bd) { bd = score; best = e; bestKind = 'enemy'; }
     }
-    if (b.kind === 'plot' && b.planted && b.growth < 100) {
-      b.growth += (world.weather === 'rain' ? 1.5 : 1) * dt;
-      if (b.growth >= 100) { b.growth = 100; addLog(world, 'Crops are ready to harvest.'); }
-    }
-  }
-  // --- regrow ---
-  for (const r of world.resources) {
-    if (r.depleted && r.regrowT > 0) {
-      r.regrowT -= dt;
-      if (r.regrowT <= 0) { r.depleted = false; r.hp = r.maxHp; }
-    }
-    if (r.hitT > 0) r.hitT -= dt;
+    return best ? { target: best, kind: bestKind } : null;
   }
 
-  // --- enemies ---
-  for (const e of [...world.enemies]) {
-    const def = ENEMY_DEFS[e.kind];
-    if (e.hitT > 0) e.hitT -= dt;
-    if (e.cd > 0) e.cd -= dt;
-    const d = dist(e.x, e.y, p.x, p.y);
-    const f = nearestFire(world, e.x, e.y, def.fireAvoid + 40);
-    let tx = p.x, ty = p.y;
-    if (f && dist(e.x, e.y, f.x, f.y) < def.fireAvoid) {
-      // Circle the firelight at its edge.
-      const a = Math.atan2(e.y - f.y, e.x - f.x) + e.strafe * 0.55 * dt;
-      tx = f.x + Math.cos(a) * (def.fireAvoid + 12);
-      ty = f.y + Math.sin(a) * (def.fireAvoid + 12);
+  function harvestNode(n) {
+    const def = NODE[n.kind];
+    n.hits -= 1;
+    // A node pays its yield when the last hit lands, not on every swing.
+    if (n.hits <= 0) {
+      const yields = def.yield;
+      for (const k in yields) {
+        let amount = yields[k];
+        if (n.kind === 'bush' && k === 'seed' && random() < 0.5) amount = 0; // seeds are a sometimes-bonus
+        if (amount > 0) { give(k, amount); addFloat(n.x, n.y - 18, `+${amount} ${ITEM_NAMES[k]}`, '#f2c94c'); }
+      }
+      if (n.kind === 'hive' && random() < def.stingChance) {
+        state.player.hp = Math.max(1, state.player.hp - def.stingDamage);
+        addFloat(state.player.x, state.player.y - 30, `Bees sting! -${def.stingDamage}`, '#ff5a6e');
+      }
+      if (n.kind === 'chest') {
+        state.stats.chests += 1;
+        addScore(SCORE.perChest);
+        addFloat(n.x, n.y - 30, 'Salvaged supplies!', '#f2c94c');
+      }
+      addBurst(n.x, n.y, n.kind === 'iron' || n.kind === 'rock' ? 'chip' : 'leaf');
+      if (n.kind === 'bush') { n.hits = 0; n.regrow = def.regrow; }
+      else state.nodes.splice(state.nodes.indexOf(n), 1);
+    } else {
+      addBurst(n.x, n.y, n.kind === 'iron' || n.kind === 'rock' ? 'chip' : 'leaf');
     }
-    const dd = dist(e.x, e.y, tx, ty);
-    if (dd > 4) {
-      const sp = def.speed * (e.hitT > 0 ? 0.4 : 1);
-      moveEntity(world, e, (tx - e.x) / dd * sp * dt, (ty - e.y) / dd * sp * dt);
+  }
+
+  function damageEnemy(e, dmg, kx, ky) {
+    e.hp -= dmg;
+    addBurst(e.x, e.y, 'hit');
+    addFloat(e.x, e.y - 22, `-${dmg}`, '#ff8a7a');
+    const d = len(kx, ky) || 1;
+    e.x += (kx / d) * 10; e.y += (ky / d) * 10;
+    if (e.hp <= 0) {
+      state.enemies.splice(state.enemies.indexOf(e), 1);
+      state.stats.kills += 1;
+      const base = ENEMY[e.kind].score;
+      const bonus = e.kind === 'wisp' ? base : 0; // wisps pay double on the blood moon
+      addScore(base + bonus);
+      if (e.kind === 'wisp') state.stats.wispKills += 1;
+      const drop = ENEMY[e.kind].drop;
+      for (const k in drop) { give(k, drop[k]); addFloat(e.x, e.y - 18, `+${drop[k]} ${ITEM_NAMES[k]}`, '#7dc96e'); }
+      addFloat(e.x, e.y - 34, `${e.kind} driven off! +${base + bonus}`, '#f2c94c');
+      questProgress('bloodmoon', null, 1);
+      return EVENT_KILL;
     }
-    // Separation.
-    for (const o of world.enemies) {
-      if (o === e) continue;
-      const od = dist(e.x, e.y, o.x, o.y);
-      if (od > 0.01 && od < 26) {
-        e.x += (e.x - o.x) / od * 14 * dt;
-        e.y += (e.y - o.y) / od * 14 * dt;
+    return 0;
+  }
+
+  function doSwing(input) {
+    const p = state.player;
+    if (p.swingT > 0) return 0;
+    const cool = state.crafted.axe ? PLAYER.axeCooldown : PLAYER.swingCooldown;
+    p.swingT = cool;
+    p.swingAnim = 0.22;
+    if (p.stamina > 0) p.stamina = Math.max(0, p.stamina - NEEDS.staminaChopCost * 0.5);
+    // A build is armed: the click places it instead of swinging.
+    if (input.build) {
+      return tryBuild(input.build, input.aimX, input.aimY);
+    }
+    // Fishing: a click on water casts; a click while a bite waits reels in.
+    if (state.fishing && state.fishing.bite) return reelFish();
+    const aimInWater = inWater(input.aimX, input.aimY);
+    if (aimInWater && state.crafted.rod && !state.fishing) return castLine(input.aimX, input.aimY);
+    // A click far away is a shot, not a chop: with a bow, loose an arrow
+    // toward it instead of harvesting whatever happens to be in reach.
+    const aimD = dist(p.x, p.y, input.aimX, input.aimY);
+    if (aimD > 130 && state.crafted.bow && state.inv.arrow > 0) {
+      const dx = input.aimX - p.x; const dy = input.aimY - p.y;
+      const d = len(dx, dy) || 1;
+      state.inv.arrow -= 1;
+      state.arrows.push({ x: p.x, y: p.y - 6, vx: (dx / d) * PLAYER.arrowSpeed, vy: (dy / d) * PLAYER.arrowSpeed, life: 1.1 });
+      addBurst(p.x + (dx / d) * 24, p.y - 6 + (dy / d) * 24, 'shoot');
+      return EVENT_SWING;
+    }
+    // Harvesting a farm plot or collecting from a trap is a click, not a swing.
+    const farm = state.buildings.find((b) => b.kind === 'farm' && dist(p.x, p.y, b.x, b.y) < 120 && dist(input.aimX, input.aimY, b.x, b.y) < 40);
+    if (farm) {
+      if (farm.planted && farm.growth >= 100) return harvestFarm(farm);
+      if (!farm.planted) return plantFarm(farm);
+      addFloat(farm.x, farm.y - 24, 'Still growing…', '#f5ead2');
+      return EVENT_SWING;
+    }
+    const hit = nearestTarget(p.x, p.y, input.aimX, input.aimY, PLAYER.swingRange);
+    if (hit) {
+      p.face = hit.target.x >= p.x ? 1 : -1;
+      if (hit.kind === 'node') { harvestNode(hit.target); return EVENT_SWING | EVENT_PICKUP; }
+      const dmg = state.crafted.axe ? PLAYER.axeDamage : PLAYER.baseDamage;
+      return EVENT_SWING | damageEnemy(hit.target, dmg, hit.target.x - p.x, hit.target.y - p.y);
+    }
+    // Nothing in reach: with a bow and arrows, shoot toward the click.
+    if (state.crafted.bow && state.inv.arrow > 0) {
+      const dx = input.aimX - p.x; const dy = input.aimY - p.y;
+      const d = len(dx, dy) || 1;
+      if (d > 60) {
+        state.inv.arrow -= 1;
+        state.arrows.push({ x: p.x, y: p.y - 6, vx: (dx / d) * PLAYER.arrowSpeed, vy: (dy / d) * PLAYER.arrowSpeed, life: 1.1 });
+        addBurst(p.x + (dx / d) * 24, p.y - 6 + (dy / d) * 24, 'shoot');
+        return EVENT_SWING;
       }
     }
-    // Attack.
-    if (d < 30 && e.cd <= 0) {
-      e.cd = 0.9;
-      let dmg = def.dmg;
-      if (p.armor) dmg = Math.round(dmg * 0.7);
-      p.hp -= dmg; p.hurtT = 0.4;
-      addLog(world, 'A ' + e.kind + ' hits you (-' + dmg + ' health).');
-      if (p.hp <= 0) { p.hp = 0; world.over = true; world.overReason = 'Slain by a ' + e.kind + '.'; return; }
+    return EVENT_SWING;
+  }
+
+  function tryBuild(kind, ax, ay) {
+    const p = state.player;
+    const def = BUILD[kind];
+    if (!def) return 0;
+    // A failed placement says so once, then stays quiet for a while, so a
+    // stuck builder does not spam the screen with the same complaint.
+    const failFloat = (x, y, text) => {
+      if (state.time - state.buildFailT < 2.5) return;
+      state.buildFailT = state.time;
+      addFloat(x, y, text, '#ff8a7a');
+    };
+    if (!canAfford(def.cost)) {
+      failFloat(p.x, p.y - 30, `Need ${costText(def.cost)}`);
+      return 0;
+    }
+    const d = dist(p.x, p.y, ax, ay);
+    const bx = d > 170 ? p.x + ((ax - p.x) / d) * 170 : ax;
+    const by = d > 170 ? p.y + ((ay - p.y) / d) * 170 : ay;
+    const cx = clamp(bx, 50, WORLD.width - 50);
+    const cy = clamp(by, 50, WORLD.height - 50);
+    if (inWater(cx, cy)) { failFloat(cx, cy - 20, 'Too wet to build'); return 0; }
+    for (const b of state.buildings) { if (dist(cx, cy, b.x, b.y) < 48) { failFloat(cx, cy - 20, 'Too close to another build'); return 0; } }
+    for (const n of state.nodes) { if (dist(cx, cy, n.x, n.y) < 34) { failFloat(cx, cy - 20, 'Something is in the way'); return 0; } }
+    if (dist(cx, cy, p.x, p.y) < 30) { failFloat(cx, cy - 20, 'Too close to you'); return 0; }
+    pay(def.cost);
+    const b = { kind, x: cx, y: cy, fuel: kind === 'fire' ? BUILD.fire.fuelMax : 0, lit: kind === 'fire', t: 0, growth: 0, planted: false, seed: Math.floor(random() * 1000) };
+    state.buildings.push(b);
+    state.stats.built += 1;
+    addScore(SCORE.perBuild);
+    addFloat(cx, cy - 24, `${def.name} built!`, '#7dc96e');
+    addBurst(cx, cy, 'build');
+    questProgress('build', null, 1);
+    return EVENT_BUILD;
+  }
+
+  function tryCraft(kind) {
+    const def = CRAFT[kind];
+    if (!def || (kind === 'bandage' ? false : state.crafted[kind])) return 0;
+    if (!canAfford(def.cost)) {
+      addFloat(state.player.x, state.player.y - 30, `Need ${costText(def.cost)}`, '#ff8a7a');
+      return 0;
+    }
+    pay(def.cost);
+    if (kind === 'bandage') { state.inv.bandage += 1; }
+    else state.crafted[kind] = true;
+    addFloat(state.player.x, state.player.y - 30, `Crafted ${def.name}!`, '#7dc96e');
+    addBurst(state.player.x, state.player.y - 10, 'craft');
+    return EVENT_CRAFT;
+  }
+
+  function eatPriority() {
+    const p = state.player;
+    const inv = state.inv;
+    if (inv.bandage > 0 && p.hp < 75) { inv.bandage -= 1; p.hp = Math.min(100, p.hp + 30); addFloat(p.x, p.y - 30, '+30 health', '#7dc96e'); return EVENT_EAT; }
+    if (inv.herb > 0 && p.hp < 75) { inv.herb -= 1; p.hp = Math.min(100, p.hp + 22); addFloat(p.x, p.y - 30, '+22 health', '#7dc96e'); return EVENT_EAT; }
+    if (inv.meal > 0) { inv.meal -= 1; p.hunger = Math.min(100, p.hunger + 42); p.hp = Math.min(100, p.hp + 12); addFloat(p.x, p.y - 30, 'Ate a cooked meal', '#f2c94c'); return EVENT_EAT; }
+    if (inv.honey > 0) { inv.honey -= 1; p.hunger = Math.min(100, p.hunger + 16); p.hp = Math.min(100, p.hp + 10); addFloat(p.x, p.y - 30, 'Ate honey', '#f2c94c'); return EVENT_EAT; }
+    if (inv.berry > 0) { inv.berry -= 1; p.hunger = Math.min(100, p.hunger + 12); addFloat(p.x, p.y - 30, 'Ate berries', '#f2c94c'); return EVENT_EAT; }
+    if (inv.veg > 0) { inv.veg -= 1; p.hunger = Math.min(100, p.hunger + 10); addFloat(p.x, p.y - 30, 'Ate a vegetable', '#f2c94c'); return EVENT_EAT; }
+    if (inv.mushroom > 0) {
+      inv.mushroom -= 1; p.hunger = Math.min(100, p.hunger + 8);
+      if (random() < 0.3) { p.hp = Math.max(1, p.hp - 4); addFloat(p.x, p.y - 30, 'Raw mushroom… -4', '#ff8a7a'); }
+      else addFloat(p.x, p.y - 30, 'Ate a mushroom', '#f2c94c');
+      return EVENT_EAT;
+    }
+    addFloat(p.x, p.y - 30, 'Nothing to eat', '#ff8a7a');
+    return 0;
+  }
+
+  function tryCook() {
+    const p = state.player;
+    if (p.cookT > 0) return 0;
+    const near = nearestFire(p.x, p.y);
+    if (!near || near.d > 120) { addFloat(p.x, p.y - 30, 'Cook at a lit campfire', '#ff8a7a'); return 0; }
+    if (!near.b.lit) { addFloat(p.x, p.y - 30, 'The fire is out — feed it with wood (G)', '#ff8a7a'); return 0; }
+    for (const r of RECIPES) {
+      if (r.pot && !state.crafted.pot) continue;
+      if (r.well && !wellBuilt()) continue;
+      if (!canAfford(r.needs)) continue;
+      pay(r.needs);
+      state.inv.meal += 1;
+      state.stats.cooked += 1;
+      addScore(SCORE.perCook);
+      p.hunger = Math.min(100, p.hunger + 4);
+      p.cookT = 1.0;
+      addFloat(near.b.x, near.b.y - 30, `Cooked ${r.name}!`, '#f2c94c');
+      addBurst(near.b.x, near.b.y - 10, 'cook');
+      questProgress('cook', null, 1);
+      return EVENT_COOK;
+    }
+    addFloat(p.x, p.y - 30, 'Nothing to cook (gather food first)', '#ff8a7a');
+    return 0;
+  }
+
+  function tryFeed() {
+    const p = state.player;
+    const near = nearestFire(p.x, p.y);
+    if (!near || near.d > 120) { addFloat(p.x, p.y - 30, 'Stand by the campfire', '#ff8a7a'); return 0; }
+    if (state.inv.wood <= 0) { addFloat(p.x, p.y - 30, 'No wood to feed the fire', '#ff8a7a'); return 0; }
+    if (!near.b.lit) {
+      // Relight a dead fire with a single log.
+      state.inv.wood -= 1;
+      near.b.lit = true;
+      near.b.fuel = 40;
+      addFloat(near.b.x, near.b.y - 30, 'Relit the fire!', '#ff9a3c');
+      addBurst(near.b.x, near.b.y - 10, 'cook');
+      return EVENT_PICKUP;
+    }
+    if (near.b.fuel >= BUILD.fire.fuelMax) { addFloat(p.x, p.y - 30, 'The fire is full', '#f2c94c'); return 0; }
+    state.inv.wood -= 1;
+    near.b.fuel = Math.min(BUILD.fire.fuelMax, near.b.fuel + 35);
+    addFloat(near.b.x, near.b.y - 30, 'Fed the fire +35', '#ff9a3c');
+    return EVENT_PICKUP;
+  }
+
+  function tryTrade() {
+    const p = state.player;
+    const t = state.trader;
+    if (!t.active || dist(p.x, p.y, t.x, t.y) > 100 || t.tradeCool > 0) return 0;
+    const inv = state.inv;
+    let done = '';
+    if (inv.pelt >= 3) { inv.pelt -= 3; inv.iron += 2; done = 'Traded 3 pelts for 2 iron'; }
+    else if (inv.pelt >= 1) { inv.pelt -= 1; inv.arrow += 5; done = 'Traded 1 pelt for 5 arrows'; }
+    else if (inv.meat >= 2) { inv.meat -= 2; inv.bandage += 1; done = 'Traded 2 meat for 1 bandage'; }
+    else if (inv.fish >= 2) { inv.fish -= 2; inv.iron += 1; done = 'Traded 2 fish for 1 iron'; }
+    if (!done) { addFloat(t.x, t.y - 30, 'Bring pelts, meat or fish to trade', '#f5ead2'); return 0; }
+    t.tradeCool = 1;
+    state.stats.trades += 1;
+    addScore(SCORE.perTrade);
+    addFloat(t.x, t.y - 30, done, '#f2c94c');
+    questProgress('trade', null, 1);
+    return EVENT_TRADE;
+  }
+
+  function castLine(ax, ay) {
+    const p = state.player;
+    if (dist(p.x, p.y, ax, ay) > 150) { addFloat(p.x, p.y - 30, 'Too far to cast there', '#ff8a7a'); return 0; }
+    state.fishing = { x: ax, y: ay, biteAt: state.time + 3 + random() * 3, bite: false, biteEnd: 0, deep: inDeepWater(ax, ay) };
+    addFloat(ax, ay - 14, 'Cast!', '#4fc3f7');
+    return EVENT_SPLASH;
+  }
+  function reelFish() {
+    const f = state.fishing;
+    state.fishing = null;
+    const kind = f.deep ? (random() < 0.35 ? 'catfish' : 'trout') : 'perch';
+    const amount = kind === 'catfish' ? 2 : 1;
+    state.inv.fish += amount;
+    state.stats.fished += 1;
+    addScore(SCORE.perFish);
+    addFloat(f.x, f.y - 18, `Caught ${amount} ${kind}! +${SCORE.perFish}`, '#4fc3f7');
+    addBurst(f.x, f.y, 'splash');
+    return EVENT_CATCH;
+  }
+  function harvestFarm(farm) {
+    if (!farm.planted || farm.growth < 100) { addFloat(farm.x, farm.y - 24, farm.planted ? 'Still growing…' : 'Plant seeds here (click with seeds)', '#f5ead2'); return 0; }
+    farm.planted = false; farm.growth = 0;
+    state.inv.veg += 3;
+    state.stats.gathered += 3;
+    addScore(3 * SCORE.perGather);
+    addFloat(farm.x, farm.y - 24, '+3 vegetables', '#7dc96e');
+    return EVENT_PICKUP;
+  }
+  function plantFarm(farm) {
+    if (farm.planted) return 0;
+    if (state.inv.seed <= 0) { addFloat(farm.x, farm.y - 24, 'No seeds — berry bushes sometimes give them', '#ff8a7a'); return 0; }
+    state.inv.seed -= 1;
+    farm.planted = true; farm.growth = 0;
+    addFloat(farm.x, farm.y - 24, 'Seeds planted', '#7dc96e');
+    return EVENT_PICKUP;
+  }
+
+  // ---- movement and collision ----
+  // Walls and shelters keep beasts out — but the keeper who raised them can
+  // always step through their own camp. Only foes are blocked by buildings,
+  // so no one can ever be locked out of their own fire.
+  function blockedAt(x, y, radius, forEnemy) {
+    if (x < 24 + radius || x > WORLD.width - 24 - radius || y < 24 + radius || y > WORLD.height - 24 - radius) return true;
+    if (forEnemy) {
+      for (const b of state.buildings) {
+        if (!BUILD[b.kind].blocks) continue;
+        const r = b.kind === 'shelter' ? 34 : 24;
+        if (dist(x, y, b.x, b.y) < r + radius) return true;
+      }
+    }
+    for (const n of state.nodes) {
+      if (n.kind === 'bush' || n.kind === 'herb' || n.kind === 'shroom' || n.kind === 'pumpkin') continue;
+      if (dist(x, y, n.x, n.y) < n.r + radius - 4) return true;
+    }
+    return false;
+  }
+  function moveCircle(e, dx, dy, radius, forEnemy) {
+    const nx = e.x + dx;
+    if (!blockedAt(nx, e.y, radius, forEnemy)) e.x = nx;
+    const ny = e.y + dy;
+    if (!blockedAt(e.x, ny, radius, forEnemy)) e.y = ny;
+  }
+
+  // ---- enemies ----
+
+  function updateEnemy(e, dt) {
+    const p = state.player;
+    if (e.cool > 0) e.cool -= dt;
+    if (e.spikeCool > 0) e.spikeCool -= dt;
+    const dPlayer = dist(e.x, e.y, p.x, p.y);
+    let speed = e.speed;
+    let tx = p.x; let ty = p.y;
+
+    if (e.kind === 'boar') {
+      if (e.restT > 0) e.restT -= dt;
+      if (e.state === 'charge') {
+        e.chargeT -= dt;
+        if (e.chargeT <= 0) { e.state = 'hunt'; e.restT = 2.5; }
+        speed = ENEMY.boar.chargeSpeed;
+      } else if (dPlayer < 70 && e.restT <= 0) {
+        e.state = 'charge'; e.chargeT = 1.4;
+        speed = ENEMY.boar.chargeSpeed;
+      } else {
+        // Graze: wander slowly, and only charge when the keeper gets close.
+        e.wanderT -= dt;
+        if (e.wanderT <= 0) { e.wanderT = 2 + random() * 2; const a = random() * TAU; e.tx = e.x + Math.cos(a) * 90; e.ty = e.y + Math.sin(a) * 90; }
+        tx = e.tx; ty = e.ty; speed = 42;
+      }
+    } else if (e.kind === 'wolf') {
+      // Wolves will not enter firelight: they circle it, waiting for a mistake.
+      const fire = nearestFire(e.x, e.y);
+      const inLight = fire && fire.b.lit && fire.d < BUILD.fire.light;
+      if (e.hp < 15) { tx = e.x + (e.x - p.x); ty = e.y + (e.y - p.y); speed = e.speed * 1.2; }
+      else if (inLight) {
+        const a = Math.atan2(e.y - fire.b.y, e.x - fire.b.x) + dt * 0.9;
+        tx = fire.b.x + Math.cos(a) * (BUILD.fire.light + 26);
+        ty = fire.b.y + Math.sin(a) * (BUILD.fire.light + 26);
+      } else if (dPlayer > 300) {
+        e.wanderT -= dt;
+        if (e.wanderT <= 0) { e.wanderT = 2 + random() * 3; const a = random() * TAU; e.tx = p.x + Math.cos(a) * 150; e.ty = p.y + Math.sin(a) * 150; }
+        tx = e.tx; ty = e.ty; speed = 85;
+      }
+    } else if (e.kind === 'bear') {
+      if (dPlayer > 340) {
+        e.wanderT -= dt;
+        if (e.wanderT <= 0) { e.wanderT = 3 + random() * 2; const a = random() * TAU; e.tx = p.x + Math.cos(a) * 260; e.ty = p.y + Math.sin(a) * 260; }
+        tx = e.tx; ty = e.ty; speed = 70;
+      }
+    } else if (e.kind === 'bandit') {
+      // Bandits ignore firelight and come straight for the keeper.
+      if (dPlayer > 420) { tx = e.tx; ty = e.ty; speed = 90; }
+    } else if (e.kind === 'wisp') {
+      const wob = Math.sin(state.time * 3 + e.wob) * 60;
+      tx = p.x + wob; ty = p.y + Math.cos(state.time * 2.4 + e.wob) * 40;
+    }
+
+    const dx = tx - e.x; const dy = ty - e.y;
+    const d = len(dx, dy);
+    if (d > 4) moveCircle(e, (dx / d) * speed * dt, (dy / d) * speed * dt, 13, true);
+
+    // Spike barricades hurt anything that touches them.
+    for (const b of state.buildings) {
+      if (b.kind !== 'spike' || e.spikeCool > 0) continue;
+      if (dist(e.x, e.y, b.x, b.y) < 34) {
+        e.spikeCool = 0.6;
+        e.hp -= BUILD.spike.damage;
+        addBurst(e.x, e.y, 'hit');
+        addFloat(e.x, e.y - 22, `-${BUILD.spike.damage}`, '#ff8a7a');
+        if (e.hp <= 0) {
+          state.enemies.splice(state.enemies.indexOf(e), 1);
+          state.stats.kills += 1;
+          addScore(ENEMY[e.kind].score);
+          const drop = ENEMY[e.kind].drop;
+          for (const k in drop) give(k, drop[k]);
+          return EVENT_KILL;
+        }
+      }
+    }
+
+    // Attack the keeper.
+    if (dPlayer < 30 && e.cool <= 0 && p.invuln <= 0 && !state.over) {
+      e.cool = 1.0;
+      const dmg = state.crafted.armor ? Math.round(e.dmg * 0.7) : e.dmg;
+      p.hp -= dmg;
+      p.invuln = PLAYER.invulnerable;
+      p.hurtT = 0.4;
+      addFloat(p.x, p.y - 30, `-${dmg}`, '#ff5a6e');
+      addBurst(p.x, p.y, 'hurt');
+      if (p.hp <= 0) { p.hp = 0; state.over = true; return EVENT_HIT | EVENT_OVER; }
+      return EVENT_HIT;
+    }
+    return 0;
+  }
+
+  function updateArrows(dt) {
+    for (let i = state.arrows.length - 1; i >= 0; i -= 1) {
+      const a = state.arrows[i];
+      a.x += a.vx * dt; a.y += a.vy * dt; a.life -= dt;
+      let dead = a.life <= 0 || a.x < 0 || a.x > WORLD.width || a.y < 0 || a.y > WORLD.height;
+      if (!dead) {
+        for (const e of state.enemies) {
+          if (dist(a.x, a.y, e.x, e.y) < 20) { damageEnemy(e, PLAYER.bowDamage, a.vx, a.vy); dead = true; break; }
+        }
+      }
+      if (dead) state.arrows.splice(i, 1);
     }
   }
+
+  // ---- the step ----
+
+  function step(dt, input, harmless) {
+    let events = 0;
+    const p = state.player;
+    const prevPhase = state.phase;
+    const prevDay = state.day;
+    state.time += dt;
+    state.day = 1 + Math.floor(state.time / DAY_LENGTH);
+    state.phase = phaseOf(state.time);
+    state.light = lightOf(state.time);
+
+    // The title screen's backdrop: time passes, nothing else happens.
+    if (harmless) {
+      for (let i = state.floats.length - 1; i >= 0; i -= 1) {
+        state.floats[i].t += dt;
+        if (state.floats[i].t > state.floats[i].life) state.floats.splice(i, 1);
+      }
+      return events;
+    }
+    // Day rollover: new weather, new quest, boars, the trader.
+    if (state.day !== prevDay && state.day <= DAYS_TO_WIN) {
+      rollDawn(state.day);
+      state.stats.daysSurvived += 1;
+      addScore(SCORE.perDay);
+      addFloat(p.x, p.y - 40, `Day ${state.day} — ${state.weather}${state.bloodMoon ? ' · BLOOD MOON' : ''}`, '#f2c94c');
+      if (state.day === DAYS_TO_WIN) addFloat(p.x, p.y - 62, 'The blood moon rises tonight. Hold the light!', '#ff5a6e');
+    }
+    // Nightfall: the hunt begins.
+    if (state.phase === PHASE_NIGHT && prevPhase !== PHASE_NIGHT && !harmless) {
+      nightfallSpawns(state.day);
+      events |= EVENT_HOWl;
+    }
+    // Dawn of day 6: survived.
+    if (state.day > DAYS_TO_WIN && !state.won) {
+      state.won = true;
+      addScore(SCORE.win);
+      events |= EVENT_WIN;
+    }
+    if (state.won || state.over) return events;
+
+    // Trader cooldown.
+    if (state.trader.tradeCool > 0) state.trader.tradeCool -= dt;
+
+    // ---- input ----
+    if (!harmless && input) {
+      if (input.craft) events |= tryCraft(input.craft);
+      if (input.eat) events |= eatPriority();
+      if (input.cook) events |= tryCook();
+      if (input.feed) events |= tryFeed();
+      // F by the trader trades; F by the fire cooks (cook wins when both are near).
+      if (input.trade) events |= tryTrade();
+      if (input.swing) events |= doSwing(input);
+
+      const mx = input.moveX || 0;
+      const my = input.moveY || 0;
+      const moving = mx !== 0 || my !== 0;
+      p.moving = moving;
+      if (moving) {
+        const d = len(mx, my) || 1;
+        const sprint = input.sprint && p.stamina > 1 && p.hunger > 5;
+        const speed = (sprint ? PLAYER.sprintSpeed : PLAYER.speed) * (p.inWater ? 0.55 : 1);
+        p.sprinting = sprint;
+        if (sprint) p.stamina = Math.max(0, p.stamina - NEEDS.staminaSprintPerSec * dt);
+        p.face = mx !== 0 ? Math.sign(mx) : p.face;
+        p.walkPhase += dt * (sprint ? 13 : 9);
+        moveCircle(p, (mx / d) * speed * dt, (my / d) * speed * dt, PLAYER.radius, false);
+      } else p.sprinting = false;
+      p.inWater = inWater(p.x, p.y);
+    }
+    if (p.swingT > 0) p.swingT -= dt;
+    if (p.cookT > 0) p.cookT -= dt;
+    if (p.swingAnim > 0) p.swingAnim -= dt;
+    if (p.invuln > 0) p.invuln -= dt;
+    if (p.hurtT > 0) p.hurtT -= dt;
+    if (p.stamina < NEEDS.staminaMax && !p.sprinting) p.stamina = Math.min(NEEDS.staminaMax, p.stamina + NEEDS.staminaRegenPerSec * dt);
+
+    // ---- needs ----
+    if (!harmless) {
+      const hungerRate = 100 / (state.day === 1 ? NEEDS.hungerDay1Seconds : NEEDS.hungerSeconds);
+      p.hunger = Math.max(0, p.hunger - hungerRate * dt);
+      const nearFire = nearestFire(p.x, p.y);
+      const byFire = nearFire && nearFire.b.lit && nearFire.d < BUILD.fire.light;
+      const sheltered = nearShelter(p.x, p.y);
+      if (state.phase === PHASE_NIGHT || state.phase === PHASE_DUSK) {
+        if (byFire) p.warmth = Math.min(100, p.warmth + NEEDS.fireWarmthPerSec * dt);
+        else if (sheltered) p.warmth = Math.min(100, p.warmth + NEEDS.shelterWarmthPerSec * dt);
+        else {
+          let rate = 100 / NEEDS.warmthNightSeconds;
+          if (state.weather === 'rain') rate *= NEEDS.warmthRainMult;
+          if (state.weather === 'storm') rate *= NEEDS.warmthStormMult;
+          p.warmth = Math.max(0, p.warmth - rate * dt);
+        }
+      } else if (state.weather === 'rain' || state.weather === 'storm') {
+        p.warmth = Math.max(0, p.warmth - (100 / NEEDS.warmthNightSeconds) * 0.4 * dt);
+      } else {
+        p.warmth = Math.min(100, p.warmth + NEEDS.dayWarmthPerSec * dt);
+      }
+      if (p.hunger <= 0) p.hp -= NEEDS.starveDps * dt;
+      if (p.warmth <= 0) p.hp -= NEEDS.freezeDps * dt;
+      if (p.hunger > 55 && p.warmth > 35 && p.hp > 0) {
+        p.hp = Math.min(100, p.hp + NEEDS.regenPerSec * dt);
+        if (sheltered && state.phase === PHASE_NIGHT) p.hp = Math.min(100, p.hp + NEEDS.regenPerSec * dt);
+      }
+      if (p.hp <= 0) { p.hp = 0; state.over = true; events |= EVENT_OVER; return events; }
+    }
+
+    // ---- fishing ----
+    if (state.fishing) {
+      const f = state.fishing;
+      if (!f.bite && state.time >= f.biteAt) { f.bite = true; f.biteEnd = state.time + 2.5; events |= EVENT_BITE; addFloat(f.x, f.y - 18, 'Bite! Click to reel!', '#4fc3f7'); }
+      else if (f.bite && state.time > f.biteEnd) { state.fishing = null; addFloat(f.x, f.y - 18, 'It got away…', '#b8a888'); }
+      else if (!f.bite && dist(p.x, p.y, f.x, f.y) > 220) { state.fishing = null; }
+    }
+
+    // ---- buildings ----
+    for (const b of state.buildings) {
+      if (b.kind === 'fire' && b.lit) {
+        let burn = 1;
+        if (state.weather === 'rain') burn = 1.6;
+        if (state.weather === 'storm') burn = 1.9;
+        b.fuel -= burn * dt;
+        if (b.fuel <= 0) { b.fuel = 0; b.lit = false; addFloat(b.x, b.y - 30, 'The fire went out!', '#ff8a7a'); }
+      }
+      if (b.kind === 'trap') {
+        b.t += dt;
+        if (b.t >= BUILD.trap.catchSeconds) {
+          b.t = 0;
+          state.inv.meat += 2;
+          state.stats.gathered += 2;
+          addScore(2 * SCORE.perGather);
+          addFloat(b.x, b.y - 24, 'Trap caught a rabbit! +2 meat', '#7dc96e');
+          events |= EVENT_PICKUP;
+        }
+      }
+      if (b.kind === 'farm' && b.planted && b.growth < 100) {
+        let rate = 100 / 90;
+        if (state.weather === 'rain') rate *= 1.5;
+        b.growth = Math.min(100, b.growth + rate * dt);
+        if (b.growth >= 100) addFloat(b.x, b.y - 24, 'Vegetables ready!', '#7dc96e');
+      }
+    }
+
+    // ---- nodes regrow ----
+    for (const n of state.nodes) {
+      if (n.kind === 'bush' && n.hits <= 0) {
+        n.regrow -= dt;
+        if (n.regrow <= 0) n.hits = n.maxHits;
+      }
+    }
+
+    // ---- enemies ----
+    if (!harmless) {
+      for (let i = state.enemies.length - 1; i >= 0; i -= 1) {
+        const ev = updateEnemy(state.enemies[i], dt);
+        events |= ev;
+        if (state.over) return events;
+      }
+      updateArrows(dt);
+    }
+
+    // ---- floats and bursts age out ----
+    for (let i = state.floats.length - 1; i >= 0; i -= 1) {
+      state.floats[i].t += dt;
+      if (state.floats[i].t > state.floats[i].life) state.floats.splice(i, 1);
+    }
+    for (let i = state.bursts.length - 1; i >= 0; i -= 1) {
+      state.bursts[i].t += dt;
+      if (state.bursts[i].t > 0.6) state.bursts.splice(i, 1);
+    }
+    return events;
+  }
+
+  function summary() {
+    const p = state.player;
+    return {
+      time: Math.round(state.time * 10) / 10,
+      day: state.day, phase: state.phase, weather: state.weather,
+      light: Math.round(state.light * 100) / 100,
+      score: state.score,
+      hp: Math.round(p.hp), hunger: Math.round(p.hunger), stamina: Math.round(p.stamina), warmth: Math.round(p.warmth),
+      x: Math.round(p.x), y: Math.round(p.y),
+      inv: { ...state.inv },
+      crafted: { ...state.crafted },
+      buildings: state.buildings.map((b) => `${b.kind}@${Math.round(b.x)},${Math.round(b.y)}${b.kind === 'fire' ? (b.lit ? `(fuel ${Math.round(b.fuel)})` : '(out)') : ''}${b.kind === 'farm' ? `(growth ${Math.round(b.growth)}${b.planted ? ', planted' : ''})` : ''}`),
+      enemies: state.enemies.map((e) => `${e.kind}(${Math.round(e.hp)})`),
+      kills: state.stats.kills, gathered: state.stats.gathered, cooked: state.stats.cooked,
+      fished: state.stats.fished, quests: state.stats.quests, chests: state.stats.chests, trades: state.stats.trades,
+      quest: state.quest ? `${state.quest.text} ${state.quest.have}/${state.quest.n}${state.quest.done ? ' DONE' : ''}` : 'none',
+      fishing: state.fishing ? (state.fishing.bite ? 'BITE!' : 'waiting') : 'no',
+      won: state.won, over: state.over,
+    };
+  }
+
+  reset();
+  return {
+    state, reset, step, summary,
+    debug: {
+      give(item, n) { give(item, n); },
+      spawn(kind) { const p = spawnPointNearPlayer(200, 300); spawnEnemy(kind, p.x, p.y); },
+      setTime(t) { state.time = t; state.day = 1 + Math.floor(t / DAY_LENGTH); state.phase = phaseOf(t); state.light = lightOf(t); },
+      teleport(x, y) { state.player.x = x; state.player.y = y; },
+      hurt(n) { state.player.hp = Math.max(1, state.player.hp - n); },
+      rollDawn(day) { rollDawn(day); },
+    },
+  };
 }
