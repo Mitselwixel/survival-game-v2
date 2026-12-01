@@ -51,6 +51,21 @@ try {
   process.exitCode = 1;
 }
 
+// Cinderwild (Survival v4): after a successful hand-in, print a one-line build summary so a local
+// run shows what was handed in without opening /output. Stdout only — nothing here touches
+// /output, so two runs stay byte-identical.
+try {
+  const dossierBytes = lstatSync(join(out, 'dossier.json')).size;
+  const gameEntries = readdirSync(join(out, 'game'), { recursive: true }).length;
+  const shots = existsSync(join(out, 'screenshots'))
+    ? readdirSync(join(out, 'screenshots')).filter((n) => !n.startsWith('.')).length
+    : 0;
+  console.log(`Cinderwild: handed in game/ (${gameEntries} entries) + ${shots} screenshots, dossier.json ${dossierBytes} bytes`);
+} catch {
+  // The dossier write above already fails loudly when /output is unusable; a summary that
+  // cannot be counted is not worth failing the hand-in over.
+}
+
 // ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
 
 /**
